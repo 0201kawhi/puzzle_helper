@@ -5,6 +5,8 @@ import 'dart:ui';
 import 'package:opencv_dart/opencv_dart.dart' as cv;
 import '../models/match_result.dart';
 import '../models/puzzle_project.dart';
+import 'ai/model_asset_manager.dart';
+import 'ai/ort_vision_engine.dart';
 import 'vision/piece_segmenter.dart';
 import 'vision/puzzle_matcher.dart';
 
@@ -38,8 +40,7 @@ class CameraFramePacket {
     this.encodeJpeg = false,
   });
 
-  /// 建立擁有獨立記憶體緩衝區的封包複本（避免 Android CameraX ImageProxy 緩衝區回收覆寫），
-  /// 供「定格畫面 (Freeze Frame)」保存以及在定格狀態下自由點擊切換不同拼圖塊重新分析使用。
+  /// 建立擁有獨立記憶體緩衝區的封包複本（供定格畫面保存與定格狀態下自由點擊切換不同拼圖塊使用）
   CameraFramePacket cloneWithIndependentBuffers({
     Offset? targetPointNormalized,
     bool? encodeJpeg,
@@ -63,7 +64,6 @@ class CameraFramePacket {
     );
   }
 
-  /// 在已複製過緩衝區的定格封包上更換目標準星座標
   CameraFramePacket copyWithTarget({
     required Offset targetPointNormalized,
     bool encodeJpeg = false,
@@ -85,10 +85,10 @@ class CameraFramePacket {
   }
 }
 
-/// 背景 Isolate 即時視覺運算調度器
+/// 背景 Isolate 即時 AI 視覺運算調度器
 ///
-/// 在獨立的 Dart Isolate 中常駐持有 [PuzzleMatcher] 的特徵索引與金字塔快取，
-/// 接收相機串流幀進行非同步去背、直邊檢測與雙引擎比對，確保主執行緒 60fps 流暢度。
+/// 在獨立的 Dart Isolate 中常駐持有 [OrtVisionEngine]（EdgeSAM + XFeat + DINOv3）與 [PuzzleMatcher] 索引快取，
+/// 接收相機串流幀進行非同步神經網路提示去背、直邊檢測與雙引擎比對，確保主執行緒 60fps 絲滑流暢度。
 class CvIsolateWorker {
   Isolate? _isolate;
   SendPort? _workerSendPort;
@@ -100,9 +100,11 @@ class CvIsolateWorker {
   bool get isBusy => _isBusy;
   bool get isReady => _workerSendPort != null;
 
-  /// 啟動背景 Isolate 並載入拼圖專案特徵索引
+  /// 先在主執行緒確保 ONNX 模型已解壓至應用目錄，再啟動背景 Isolate 載入神經網路與拼圖索引
   Future<void> startAndInitialize(PuzzleProject project) async {
     await dispose();
+    final modelPaths = await ModelAssetManager.ensureModelsReady();
+
     _initCompleter = Completer<void>();
     final receivePort = ReceivePort();
     _mainReceivePort = receivePort;
@@ -113,6 +115,7 @@ class CvIsolateWorker {
         _workerSendPort!.send({
           'cmd': 'init',
           'project': project.toJson(),
+          'modelPaths': modelPaths.toJson(),
         });
       } else if (message is Map<String, dynamic>) {
         final type = message['type'] as String?;
@@ -135,7 +138,7 @@ class CvIsolateWorker {
           }
           if (_initCompleter != null && !_initCompleter!.isCompleted) {
             _initCompleter!
-                .completeError(message['message'] ?? 'Unknown error');
+                .completeError(message['message'] ?? 'Unknown AI worker error');
           }
         }
       }
@@ -144,15 +147,16 @@ class CvIsolateWorker {
     _isolate = await Isolate.spawn(
       _isolateEntry,
       receivePort.sendPort,
-      debugName: 'PuzzleVisionIsolate',
+      debugName: 'PuzzleNeuralVisionIsolate',
     );
 
     return _initCompleter!.future;
   }
 
-  /// 傳送單幀即時串流畫面至背景 Isolate（若上一幀尚未完成則自動略過，避免佇列堆積）
+  /// 傳送單幀即時串流畫面至背景 Isolate（若上一幀尚未完成則自動略過，防止佇列堆積）
   Future<FrameAnalysisResult?> processCameraFrame(
-      CameraFramePacket packet) async {
+    CameraFramePacket packet,
+  ) async {
     if (_workerSendPort == null || _isBusy) return null;
     _isBusy = true;
     _pendingFrameCompleter = Completer<FrameAnalysisResult>();
@@ -163,11 +167,11 @@ class CvIsolateWorker {
     return _pendingFrameCompleter!.future;
   }
 
-  /// 保證執行的單幀分析（用於「定格畫面」擷取快照與定格後點擊切換不同拼圖塊）
+  /// 保證執行的單幀分析（用於「定格畫面」擷取高畫質快照與定格後點擊切換不同拼圖塊）
   Future<FrameAnalysisResult?> processFrameGuaranteed(
-      CameraFramePacket packet) async {
+    CameraFramePacket packet,
+  ) async {
     if (_workerSendPort == null) return null;
-    // 若剛好有一幀即時串流正在運算中，先等待其完成再立刻處理定格幀
     while (_isBusy && _pendingFrameCompleter != null) {
       try {
         await _pendingFrameCompleter!.future;
@@ -186,7 +190,19 @@ class CvIsolateWorker {
   }
 
   Future<void> dispose() async {
-    _workerSendPort?.send({'cmd': 'dispose'});
+    if (_workerSendPort != null) {
+      final ackPort = ReceivePort();
+      _workerSendPort!.send({
+        'cmd': 'dispose',
+        'ack': ackPort.sendPort,
+      });
+      try {
+        await ackPort.first.timeout(const Duration(milliseconds: 400));
+      } catch (_) {
+      } finally {
+        ackPort.close();
+      }
+    }
     _isolate?.kill(priority: Isolate.immediate);
     _isolate = null;
     _workerSendPort = null;
@@ -200,6 +216,7 @@ class CvIsolateWorker {
     final workerReceivePort = ReceivePort();
     mainSendPort.send(workerReceivePort.sendPort);
 
+    OrtVisionEngine? aiEngine;
     PuzzleMatcher? matcher;
 
     workerReceivePort.listen((message) {
@@ -209,9 +226,19 @@ class CvIsolateWorker {
       if (cmd == 'init') {
         try {
           final projectJson = message['project'] as Map<String, dynamic>;
+          final pathsJson = message['modelPaths'] as Map<String, dynamic>;
           final project = PuzzleProject.fromJson(projectJson);
+          final modelPaths = AiModelPaths.fromJson(pathsJson);
+
           matcher?.dispose();
-          matcher = PuzzleMatcher(project)..initializeIndex();
+          matcher = null;
+          aiEngine ??= OrtVisionEngine();
+          if (!aiEngine!.isInitialized) {
+            aiEngine!.initialize(modelPaths, intraThreads: 4);
+          }
+
+          matcher = PuzzleMatcher(project, aiEngine: aiEngine!)
+            ..initializeIndex();
           mainSendPort.send({'type': 'initialized'});
         } catch (e) {
           mainSendPort.send({
@@ -232,7 +259,6 @@ class CvIsolateWorker {
 
           final packet = message['packet'] as CameraFramePacket;
 
-          // 若需要定格快照 (encodeJpeg == true)，先以原解析度轉換並編碼出清晰 JPEG 供 UI 覆蓋顯示
           Uint8List? encodedJpeg;
           if (packet.encodeJpeg) {
             final fullResBgr =
@@ -263,14 +289,15 @@ class CvIsolateWorker {
             return;
           }
 
-          // 1. 自適應桌面去背與目標拼圖塊分割
+          // 1. EdgeSAM 提示分割網路 + 多片候選去背與直邊幾何分析
           final segmented = PieceSegmenter.segmentFrame(
             frameBgr: frameBgr,
             targetPointNormalized: packet.targetPointNormalized,
+            aiEngine: aiEngine,
           );
           frameBgr.dispose();
 
-          // 2. 雙引擎拼圖落點比對
+          // 2. XFeat + DINOv3 雙神經引擎落點與旋轉角定位
           final candidates = matcher!.matchPiece(segmented.targetPatch);
           final activeId = segmented.targetPatch.pieceInfo.id;
           segmented.targetPatch.dispose();
@@ -286,21 +313,25 @@ class CvIsolateWorker {
               frozenFrameJpeg: encodedJpeg,
             ),
           });
-        } catch (e) {
+        } catch (_) {
           mainSendPort.send({
             'type': 'frame_result',
             'result': FrameAnalysisResult.empty,
           });
         }
       } else if (cmd == 'dispose') {
+        final ackPort = message['ack'] as SendPort?;
         matcher?.dispose();
         matcher = null;
+        aiEngine?.disposeSync();
+        aiEngine = null;
+        ackPort?.send(true);
         workerReceivePort.close();
       }
     });
   }
 
-  /// 將 YUV420 (Android) 或 BGRA8888 (iOS) 相機原始緩衝區轉為已轉正的 BGR Mat
+  /// 將 YUV420 (Android) 或 BGRA8888 (iOS) 相機原始緩衝區轉為已轉正的直立 BGR Mat
   static cv.Mat? _convertCameraPacketToBgrMat(
     CameraFramePacket p, {
     required bool fullResolution,
@@ -309,7 +340,6 @@ class CvIsolateWorker {
     final int srcH = p.height;
     if (srcW <= 0 || srcH <= 0) return null;
 
-    // 即時分析時將長邊降採樣至約 640px 以提升幀率；定格快照則保留完整解析度
     final int step = (!fullResolution && srcW > 960) ? 2 : 1;
     final int outW = srcW ~/ step;
     final int outH = srcH ~/ step;
@@ -317,7 +347,7 @@ class CvIsolateWorker {
 
     if (p.isBgra) {
       final bytes = p.yPlaneOrBgraBytes;
-      final stride = p.yRowStride;
+      final int stride = p.yRowStride;
       int dstIdx = 0;
       for (int y = 0; y < outH; y++) {
         final int sy = y * step;
@@ -326,9 +356,9 @@ class CvIsolateWorker {
           final int sx = x * step;
           final int idx = rowOffset + sx * 4;
           if (idx + 2 < bytes.length) {
-            bgrBytes[dstIdx++] = bytes[idx]; // B
-            bgrBytes[dstIdx++] = bytes[idx + 1]; // G
-            bgrBytes[dstIdx++] = bytes[idx + 2]; // R
+            bgrBytes[dstIdx++] = bytes[idx];
+            bgrBytes[dstIdx++] = bytes[idx + 1];
+            bgrBytes[dstIdx++] = bytes[idx + 2];
           } else {
             dstIdx += 3;
           }
@@ -360,7 +390,8 @@ class CvIsolateWorker {
           final int vVal = uvIdx < vPlane.length ? vPlane[uvIdx] - 128 : 0;
 
           final int r = (yVal + ((359 * vVal) >> 8)).clamp(0, 255);
-          final int g = (yVal - ((88 * uVal + 183 * vVal) >> 8)).clamp(0, 255);
+          final int g =
+              (yVal - ((88 * uVal + 183 * vVal) >> 8)).clamp(0, 255);
           final int b = (yVal + ((454 * uVal) >> 8)).clamp(0, 255);
 
           bgrBytes[dstIdx++] = b;
@@ -372,8 +403,6 @@ class CvIsolateWorker {
 
     final rawMat = cv.Mat.fromList(outH, outW, cv.MatType.CV_8UC3, bgrBytes);
 
-    // 依據手機鏡頭感測器方向 (Sensor Orientation) 旋轉為直立畫面
-    // 注意：iOS AVFoundation (BGRA) 若已將緩衝區轉為直立尺寸 (outH >= outW)，則不重複旋轉
     final int effectiveRotationDeg =
         (p.isBgra && outH >= outW) ? 0 : (p.sensorOrientationDeg % 360);
     switch (effectiveRotationDeg) {

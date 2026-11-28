@@ -21,6 +21,12 @@ jobs:
           distribution: 'temurin'
           java-version: '17'
 
+      - name: Accept Android SDK licenses for API 36
+        run: |
+          if [ -n "$ANDROID_HOME" ] && [ -x "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" ]; then
+            yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null 2>&1 || true
+          fi
+
       - name: Set up Flutter
         uses: subosito/flutter-action@v2
         with:
@@ -32,6 +38,7 @@ jobs:
         run: |
           mkdir -p /tmp/puzzle_backup
           cp -r lib /tmp/puzzle_backup/
+          cp -r assets /tmp/puzzle_backup/
           cp pubspec.yaml /tmp/puzzle_backup/
           cp analysis_options.yaml /tmp/puzzle_backup/
           cp android/app/src/main/AndroidManifest.xml /tmp/puzzle_backup/AndroidManifest.xml
@@ -41,20 +48,48 @@ jobs:
 
           rm -rf lib test
           cp -r /tmp/puzzle_backup/lib ./
+          cp -r /tmp/puzzle_backup/assets ./
           cp /tmp/puzzle_backup/pubspec.yaml ./
           cp /tmp/puzzle_backup/analysis_options.yaml ./
           cp /tmp/puzzle_backup/AndroidManifest.xml android/app/src/main/AndroidManifest.xml
 
-          # Ensure minSdk is at least 24 and compileSdk is 35 for camera & opencv_dart
+          # Verify bundled ONNX models exist and are non-empty
+          for model in xfeat_extractor.onnx dinov3_dense.onnx edgesam_roi_seg.onnx; do
+            if [ ! -s "assets/models/$model" ]; then
+              echo "::error::Missing or empty ONNX model: assets/models/$model"
+              exit 1
+            fi
+            ls -lh "assets/models/$model"
+          done
+
+          # Ensure minSdk is 24, compileSdk is 36 (for onnxruntime_v2 1.23+), and resolve native libc++_shared.so collisions
           if [ -f android/app/build.gradle ]; then
             sed -i 's/minSdk = flutter.minSdkVersion/minSdk = 24/g' android/app/build.gradle
             sed -i 's/minSdkVersion flutter.minSdkVersion/minSdkVersion 24/g' android/app/build.gradle
-            sed -i 's/compileSdk = flutter.compileSdkVersion/compileSdk = 35/g' android/app/build.gradle
-            sed -i 's/compileSdkVersion flutter.compileSdkVersion/compileSdkVersion 35/g' android/app/build.gradle
+            sed -i 's/compileSdk = flutter.compileSdkVersion/compileSdk = 36/g' android/app/build.gradle
+            sed -i 's/compileSdkVersion flutter.compileSdkVersion/compileSdkVersion 36/g' android/app/build.gradle
+            cat << 'EOF' >> android/app/build.gradle
+
+          android {
+              packagingOptions {
+                  pickFirst '**/libc++_shared.so'
+              }
+          }
+          EOF
           fi
           if [ -f android/app/build.gradle.kts ]; then
             sed -i 's/minSdk = flutter.minSdkVersion/minSdk = 24/g' android/app/build.gradle.kts
-            sed -i 's/compileSdk = flutter.compileSdkVersion/compileSdk = 35/g' android/app/build.gradle.kts
+            sed -i 's/compileSdk = flutter.compileSdkVersion/compileSdk = 36/g' android/app/build.gradle.kts
+            cat << 'EOF' >> android/app/build.gradle.kts
+
+          android {
+              packaging {
+                  jniLibs {
+                      pickFirsts.add("**/libc++_shared.so")
+                  }
+              }
+          }
+          EOF
           fi
 
       - name: Install dependencies
@@ -80,7 +115,7 @@ jobs:
           BUILD_CODE=$?
           echo "$BUILD_OUT"
           if [ $BUILD_CODE -ne 0 ]; then
-            echo "$BUILD_OUT" | tail -n 35 | while read -r line; do
+            echo "$BUILD_OUT" | tail -n 45 | while read -r line; do
               echo "::error::$line"
             done
             exit $BUILD_CODE

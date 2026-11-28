@@ -1,7 +1,7 @@
 name: puzzle_helper
-description: 即時 AR 拼圖定位助手 App — 支援「1張全貌底圖 + 多張高解析局部圖」混合映射與本地端 OpenCV 雙引擎視覺比對。
+description: 即時 AR 拼圖定位助手 App — 搭載本地端 XFeat 特徵網路、Meta DINOv3 稠密語義骨幹與 EdgeSAM 提示分割引擎。
 publish_to: 'none'
-version: 1.0.0+1
+version: 2.0.0+2
 
 environment:
   sdk: '>=3.3.0 <4.0.0'
@@ -12,6 +12,7 @@ dependencies:
   camera: ^0.11.0+2
   image_picker: ^1.1.2
   opencv_dart: ^1.2.4
+  onnxruntime_v2: ^1.23.2+2
   path_provider: ^2.1.4
   path: ^1.9.0
   uuid: ^4.4.2
@@ -24,3 +25,5 @@ dev_dependencies:
 
 flutter:
   uses-material-design: true
+  assets:
+    - assets/models/

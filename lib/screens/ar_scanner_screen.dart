@@ -35,8 +35,12 @@ class _ArScannerScreenState extends State<ArScannerScreen>
 
   CameraController? _cameraController;
   bool _isInitializing = true;
-  String _statusMessage = '正在初始化 OpenCV 雙引擎與高畫質局部圖索引...';
+  String _statusMessage = '正在啟動 EdgeSAM · XFeat · DINOv3 本地神經網路引擎...';
   String? _errorMessage;
+
+  /// 即時串流防手震平滑快取（消除手持微幅晃動造成的落點與箭頭抖動）
+  CandidateLocation? _prevTopCandidate;
+  DateTime? _lastConfidentHitAt;
 
   /// 版面模式：false = 上下分割 (預設), true = 全螢幕相機 + 浮動子母畫面 (PiP)
   bool _isPipMode = false;
@@ -121,7 +125,10 @@ class _ArScannerScreenState extends State<ArScannerScreen>
       _wantsFreezeCapture = false;
       _frozenFrameJpeg = null;
       _frozenPacket = null;
-      _statusMessage = '正在建立全貌圖與 ${_project.detailTiles.length} 張局部圖特徵索引...';
+      _prevTopCandidate = null;
+      _lastConfidentHitAt = null;
+      _statusMessage =
+          '正在載入 EdgeSAM / XFeat / DINOv3 並建立 ${_project.detailTiles.length + 1} 張參考圖特徵索引...';
     });
 
     try {
@@ -258,17 +265,106 @@ class _ArScannerScreenState extends State<ArScannerScreen>
     // 2. 定格狀態或擷取定格快照期間，不處理即時串流幀（底層 CameraPreview 保持連線不中斷）
     if (_isFrozen || _isCapturingFreeze || _cvWorker.isBusy) return;
 
-    // 3. 一般即時 AR 串流分析
+    // 3. 一般即時 AR 串流分析（套用時間軸 EMA 防手震平滑）
     final packet = _buildPacketFromCameraImage(image, controller);
     _cvWorker.processCameraFrame(packet).then((result) {
       if (result == null || !mounted || _isFrozen || _isCapturingFreeze) return;
+      final stabilized = _stabilizeLiveResult(result);
       setState(() {
-        _analysisResult = result;
-        if (_selectedCandidateIndex >= result.candidates.length) {
+        _analysisResult = stabilized;
+        if (_selectedCandidateIndex >= stabilized.candidates.length) {
           _selectedCandidateIndex = 0;
         }
       });
     });
+  }
+
+  /// 對即時串流結果執行圓周角度與座標 EMA 平滑，並過濾單幀手震殘影造成的閃爍
+  FrameAnalysisResult _stabilizeLiveResult(FrameAnalysisResult incoming) {
+    final now = DateTime.now();
+    if (incoming.candidates.isEmpty) {
+      if (_prevTopCandidate != null &&
+          _lastConfidentHitAt != null &&
+          now.difference(_lastConfidentHitAt!).inMilliseconds < 280 &&
+          _prevTopCandidate!.confidence >= 0.65) {
+        return FrameAnalysisResult(
+          detectedPieces: incoming.detectedPieces,
+          activePieceId: incoming.activePieceId,
+          candidates: [_prevTopCandidate!],
+          processingTimeMs: incoming.processingTimeMs,
+        );
+      }
+      _prevTopCandidate = null;
+      return incoming;
+    }
+
+    final top = incoming.candidates.first;
+    CandidateLocation smoothedTop = top;
+    final prev = _prevTopCandidate;
+
+    if (prev != null &&
+        (top.overviewCenterNormalized - prev.overviewCenterNormalized)
+                .distance <
+            0.048) {
+      const double alpha = 0.58;
+      final blendedCenter = Offset.lerp(
+        prev.overviewCenterNormalized,
+        top.overviewCenterNormalized,
+        alpha,
+      )!;
+      final blendedSize = Size.lerp(
+        prev.overviewSizeNormalized,
+        top.overviewSizeNormalized,
+        alpha,
+      )!;
+      final double blendedUpDeg = _lerpAngleDeg(
+        prev.upArrowAngleInCameraDeg,
+        top.upArrowAngleInCameraDeg,
+        alpha,
+      );
+      final double blendedCwDeg = _lerpAngleDeg(
+        prev.requiredClockwiseRotationDeg,
+        top.requiredClockwiseRotationDeg,
+        alpha,
+      );
+
+      smoothedTop = CandidateLocation(
+        rank: 1,
+        overviewCenterNormalized: blendedCenter,
+        overviewSizeNormalized: blendedSize,
+        upArrowAngleInCameraDeg: blendedUpDeg,
+        requiredClockwiseRotationDeg: blendedCwDeg,
+        confidence: prev.confidence * (1.0 - alpha) + top.confidence * alpha,
+        engineUsed: top.engineUsed,
+        matchedTileId: top.matchedTileId,
+        matchedTileLabel: top.matchedTileLabel,
+      );
+    }
+
+    _prevTopCandidate = smoothedTop;
+    if (smoothedTop.confidence >= 0.60) {
+      _lastConfidentHitAt = now;
+    }
+
+    final updatedCandidates = <CandidateLocation>[
+      smoothedTop,
+      ...incoming.candidates.skip(1),
+    ];
+    return FrameAnalysisResult(
+      detectedPieces: incoming.detectedPieces,
+      activePieceId: incoming.activePieceId,
+      candidates: updatedCandidates,
+      processingTimeMs: incoming.processingTimeMs,
+      frozenFrameJpeg: incoming.frozenFrameJpeg,
+    );
+  }
+
+  static double _lerpAngleDeg(double aDeg, double bDeg, double t) {
+    final double aRad = aDeg * math.pi / 180.0;
+    final double bRad = bDeg * math.pi / 180.0;
+    final double x = (1.0 - t) * math.cos(aRad) + t * math.cos(bRad);
+    final double y = (1.0 - t) * math.sin(aRad) + t * math.sin(bRad);
+    return math.atan2(y, x) * 180.0 / math.pi;
   }
 
   /// 切換「定格畫面 / 解除定格」：
@@ -299,6 +395,8 @@ class _ArScannerScreenState extends State<ArScannerScreen>
   void _updateTargetPoint(Offset newTarget) {
     setState(() {
       _targetPointNormalized = newTarget;
+      _prevTopCandidate = null;
+      _lastConfidentHitAt = null;
     });
 
     if (_isFrozen && _frozenPacket != null) {

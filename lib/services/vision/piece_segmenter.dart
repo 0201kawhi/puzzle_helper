@@ -2,6 +2,7 @@ import 'dart:math' as math;
 import 'dart:ui';
 import 'package:opencv_dart/opencv_dart.dart' as cv;
 import '../../models/match_result.dart';
+import '../ai/ort_vision_engine.dart';
 
 /// 單塊目標拼圖分割結果（包含裁切後的影像與內縮去背遮罩）
 class SegmentedTargetPatch {
@@ -25,28 +26,314 @@ class SegmentedTargetPatch {
   }
 }
 
-/// 自適應桌面去背、內縮遮罩與直邊（邊框塊）幾何檢測器
+/// 混合式 EdgeSAM 提示分割網路 + 多片候選輪廓偵測與直邊幾何分析器
+///
+/// 1. 透過快速色彩+邊緣掃描標記出鏡頭中所有散落的候選拼圖塊（供使用者點擊切換）。
+/// 2. 針對目前鎖定的目標點 [targetPointNormalized]，優先啟動 **EdgeSAM (RepViT-m1)**
+///    提示分割神經網路，在複雜木紋、切割墊格線、雜亂桌面上零樣本精準切出目標拼圖塊凹凸齒輪廓！
+/// 3. 自動分析輪廓四邊是否含「直邊（邊框塊）」或「雙直邊（角落塊）」，並建立內縮遮罩排除邊緣陰影。
 class PieceSegmenter {
-  /// 分析單幀相機 BGR 影像：
-  /// 1. 自動取樣畫面周邊作為桌面背景色，分割出畫面中所有拼圖塊輪廓。
-  /// 2. 鎖定最靠近 [targetPointNormalized]（預設為中央準星 0.5, 0.5）的拼圖塊。
-  /// 3. 建立微幅內縮遮罩 (Eroded Mask) 並分析是否含「直邊（邊框塊/角落塊）」。
-  /// 4. 若桌面紋理過於複雜無法分割輪廓，自動退回「準星圓形核心取樣」保底模式。
   static ({
     List<DetectedPiece> allPieces,
     SegmentedTargetPatch targetPatch,
   }) segmentFrame({
     required cv.Mat frameBgr,
     Offset targetPointNormalized = const Offset(0.5, 0.5),
+    OrtVisionEngine? aiEngine,
   }) {
     final int frameW = frameBgr.cols;
     final int frameH = frameBgr.rows;
     final double frameArea = (frameW * frameH).toDouble();
 
+    // 1. 快速掃描全畫面其他散落拼圖塊（供 AR 畫面呈現多片可點擊外框）
+    final classical = _scanClassicalCandidateContours(
+      frameBgr: frameBgr,
+      frameW: frameW,
+      frameH: frameH,
+      frameArea: frameArea,
+    );
+
+    final detectedPieces = classical.pieces;
+    final classicalContours = classical.contours;
+    final validContourIndices = classical.validIndices;
+
+    try {
+      // 2. 優先使用 EdgeSAM 神經網路針對鎖定準星/點擊座標執行高精度提示去背分割
+      if (aiEngine != null && aiEngine.isInitialized) {
+        final samResult = aiEngine.segmentPieceAtPoint(
+          frameBgr: frameBgr,
+          targetNormX: targetPointNormalized.dx,
+          targetNormY: targetPointNormalized.dy,
+        );
+
+        if (samResult != null) {
+          try {
+            final samSegmented = _extractActivePatchFromSamMask(
+              frameBgr: frameBgr,
+              samFullMask: samResult.fullFrameMask,
+              targetPointNormalized: targetPointNormalized,
+              existingPieces: detectedPieces,
+            );
+            if (samSegmented != null) {
+              return samSegmented;
+            }
+          } finally {
+            samResult.fullFrameMask.dispose();
+          }
+        }
+      }
+
+      // 3. 次選：若未載入神經網路或目標處無明顯物件，使用傳統輪廓中距離目標點最近的拼圖塊
+      if (detectedPieces.isNotEmpty) {
+        int bestIdx = 0;
+        double minDist = double.infinity;
+        for (int i = 0; i < detectedPieces.length; i++) {
+          final double d =
+              (detectedPieces[i].centerNormalized - targetPointNormalized)
+                  .distance;
+          if (d < minDist) {
+            minDist = d;
+            bestIdx = i;
+          }
+        }
+
+        final updatedList = <DetectedPiece>[];
+        for (int i = 0; i < detectedPieces.length; i++) {
+          updatedList.add(
+            detectedPieces[i].copyWith(isLockedTarget: i == bestIdx),
+          );
+        }
+
+        final activePiece = updatedList[bestIdx];
+        final targetContour = classicalContours[validContourIndices[bestIdx]];
+        final rect = cv.boundingRect(targetContour);
+
+        final roiRect = cv.Rect(
+          rect.x.clamp(0, frameW - 2),
+          rect.y.clamp(0, frameH - 2),
+          rect.width.clamp(2, frameW - rect.x),
+          rect.height.clamp(2, frameH - rect.y),
+        );
+
+        final fullPieceMask = cv.Mat.zeros(frameH, frameW, cv.MatType.CV_8UC1);
+        cv.drawContours(
+          fullPieceMask,
+          classicalContours,
+          validContourIndices[bestIdx],
+          cv.Scalar.all(255),
+          thickness: -1,
+        );
+
+        final croppedBgr = frameBgr.region(roiRect).clone();
+        final croppedMask = fullPieceMask.region(roiRect).clone();
+        fullPieceMask.dispose();
+
+        final erodedMask = _buildErodedMask(croppedMask, roiRect.width, roiRect.height);
+        croppedMask.dispose();
+
+        return (
+          allPieces: updatedList,
+          targetPatch: SegmentedTargetPatch(
+            pieceInfo: activePiece,
+            croppedBgr: croppedBgr,
+            erodedMask: erodedMask,
+          ),
+        );
+      }
+    } finally {
+      classicalContours.dispose();
+    }
+
+    // 4. 終極保底：擷取準星中央圓形核心圖案
+    return _buildCircularCoreFallback(
+      frameBgr: frameBgr,
+      frameW: frameW,
+      frameH: frameH,
+      targetPointNormalized: targetPointNormalized,
+    );
+  }
+
+  /// 從 EdgeSAM 輸出的全畫面遮罩提取最靠近目標點的完整拼圖輪廓、幾何直邊分類與內縮遮罩
+  static ({
+    List<DetectedPiece> allPieces,
+    SegmentedTargetPatch targetPatch,
+  })? _extractActivePatchFromSamMask({
+    required cv.Mat frameBgr,
+    required cv.Mat samFullMask,
+    required Offset targetPointNormalized,
+    required List<DetectedPiece> existingPieces,
+  }) {
+    final int frameW = frameBgr.cols;
+    final int frameH = frameBgr.rows;
+    final double frameArea = (frameW * frameH).toDouble();
+
+    final closeK = cv.getStructuringElement(cv.MORPH_ELLIPSE, (5, 5));
+    final smoothedMask = cv.morphologyEx(samFullMask, cv.MORPH_CLOSE, closeK);
+    closeK.dispose();
+
+    final (samContours, samHierarchy) = cv.findContours(
+      smoothedMask,
+      cv.RETR_EXTERNAL,
+      cv.CHAIN_APPROX_SIMPLE,
+    );
+    samHierarchy.dispose();
+    smoothedMask.dispose();
+
+    try {
+      if (samContours.isEmpty) return null;
+
+      final double targetPxX = targetPointNormalized.dx * frameW;
+      final double targetPxY = targetPointNormalized.dy * frameH;
+      final double minArea = frameArea * 0.004;
+      final double maxArea = frameArea * 0.65;
+
+      int chosenIdx = -1;
+      double bestScore = -1e9;
+
+      for (int i = 0; i < samContours.length; i++) {
+        final c = samContours[i];
+        final double area = cv.contourArea(c);
+        if (area < minArea || area > maxArea) continue;
+
+        final rect = cv.boundingRect(c);
+        final double aspect =
+            rect.width / math.max(1.0, rect.height.toDouble());
+        if (aspect < 0.30 || aspect > 3.3) continue;
+
+        final double signedDist = cv.pointPolygonTest(
+          c,
+          cv.Point2f(targetPxX, targetPxY),
+          true,
+        );
+        // 優先選擇包覆點擊點 (signedDist >= 0) 且面積適中的主輪廓
+        final double score = (signedDist >= -6.0 ? 1000.0 : signedDist) +
+            math.sqrt(area) * 0.5;
+        if (score > bestScore) {
+          bestScore = score;
+          chosenIdx = i;
+        }
+      }
+
+      if (chosenIdx < 0) return null;
+
+      final contour = samContours[chosenIdx];
+      final rect = cv.boundingRect(contour);
+      final rotRect = cv.minAreaRect(contour);
+
+      final centerNorm = Offset(
+        (rotRect.center.x / frameW).clamp(0.0, 1.0),
+        (rotRect.center.y / frameH).clamp(0.0, 1.0),
+      );
+      final bboxNorm = Rect.fromLTWH(
+        (rect.x / frameW).clamp(0.0, 1.0),
+        (rect.y / frameH).clamp(0.0, 1.0),
+        (rect.width / frameW).clamp(0.01, 1.0),
+        (rect.height / frameH).clamp(0.01, 1.0),
+      );
+
+      final double peri = cv.arcLength(contour, true);
+      final approx = cv.approxPolyDP(contour, 0.009 * peri, true);
+      final polyNorm = <Offset>[];
+      for (int j = 0; j < approx.length; j++) {
+        final pt = approx[j];
+        polyNorm.add(Offset(pt.x / frameW, pt.y / frameH));
+      }
+      approx.dispose();
+
+      final edgeAnalysis = _analyzeContourEdges(contour, rotRect);
+
+      // 合併多片偵測清單：移除與 EdgeSAM 主目標重疊的粗糙傳統輪廓，保留其餘散落拼圖塊供點擊切換
+      final mergedPieces = <DetectedPiece>[];
+      int nextId = 1;
+      for (final p in existingPieces) {
+        final double centerDist = (p.centerNormalized - centerNorm).distance;
+        final Rect inter = p.boundingBoxNormalized.intersect(bboxNorm);
+        final bool overlapsActive = centerDist < 0.085 ||
+            (inter.width > 0 &&
+                inter.height > 0 &&
+                (inter.width * inter.height) >
+                    0.35 *
+                        (p.boundingBoxNormalized.width *
+                            p.boundingBoxNormalized.height));
+        if (!overlapsActive) {
+          mergedPieces.add(
+            DetectedPiece(
+              id: nextId++,
+              boundingBoxNormalized: p.boundingBoxNormalized,
+              centerNormalized: p.centerNormalized,
+              contourPointsNormalized: p.contourPointsNormalized,
+              principalAngleDeg: p.principalAngleDeg,
+              edgeType: p.edgeType,
+              flatEdgeNormalAnglesDeg: p.flatEdgeNormalAnglesDeg,
+              isLockedTarget: false,
+            ),
+          );
+        }
+      }
+
+      final int activeId = nextId;
+      final activePiece = DetectedPiece(
+        id: activeId,
+        boundingBoxNormalized: bboxNorm,
+        centerNormalized: centerNorm,
+        contourPointsNormalized: polyNorm,
+        principalAngleDeg: rotRect.angle,
+        edgeType: edgeAnalysis.edgeType,
+        flatEdgeNormalAnglesDeg: edgeAnalysis.flatNormalsDeg,
+        isLockedTarget: true,
+      );
+      mergedPieces.add(activePiece);
+
+      final roiRect = cv.Rect(
+        rect.x.clamp(0, frameW - 2),
+        rect.y.clamp(0, frameH - 2),
+        rect.width.clamp(2, frameW - rect.x),
+        rect.height.clamp(2, frameH - rect.y),
+      );
+
+      final cleanFullMask = cv.Mat.zeros(frameH, frameW, cv.MatType.CV_8UC1);
+      cv.drawContours(
+        cleanFullMask,
+        samContours,
+        chosenIdx,
+        cv.Scalar.all(255),
+        thickness: -1,
+      );
+
+      final croppedBgr = frameBgr.region(roiRect).clone();
+      final croppedMask = cleanFullMask.region(roiRect).clone();
+      cleanFullMask.dispose();
+
+      final erodedMask = _buildErodedMask(croppedMask, roiRect.width, roiRect.height);
+      croppedMask.dispose();
+
+      return (
+        allPieces: mergedPieces,
+        targetPatch: SegmentedTargetPatch(
+          pieceInfo: activePiece,
+          croppedBgr: croppedBgr,
+          erodedMask: erodedMask,
+        ),
+      );
+    } finally {
+      samContours.dispose();
+    }
+  }
+
+  /// 快速掃描全畫面所有散落拼圖塊候選輪廓
+  static ({
+    List<DetectedPiece> pieces,
+    cv.Contours contours,
+    List<int> validIndices,
+  }) _scanClassicalCandidateContours({
+    required cv.Mat frameBgr,
+    required int frameW,
+    required int frameH,
+    required double frameArea,
+  }) {
     final lab = cv.cvtColor(frameBgr, cv.COLOR_BGR2Lab);
     final gray = cv.cvtColor(frameBgr, cv.COLOR_BGR2GRAY);
 
-    // 1. 取樣畫面四周邊框 (8% 寬度) 估計桌面背景 LAB 色彩分佈
     final bgMask = cv.Mat.zeros(frameH, frameW, cv.MatType.CV_8UC1);
     final int marginX = math.max(8, (frameW * 0.08).round());
     final int marginY = math.max(8, (frameH * 0.08).round());
@@ -67,7 +354,6 @@ class PieceSegmenter {
     final (meanBg, stdBg) = cv.meanStdDev(lab, mask: bgMask);
     bgMask.dispose();
 
-    // 計算與桌面背景的色差遮罩
     final double tolL = math.max(22.0, stdBg.val1 * 2.4);
     final double tolA = math.max(12.0, stdBg.val2 * 2.6);
     final double tolB = math.max(12.0, stdBg.val3 * 2.6);
@@ -98,7 +384,6 @@ class PieceSegmenter {
     final inBgRange = cv.inRange(lab, lowerBg, upperBg);
     final fgColorMask = cv.bitwiseNOT(inBgRange);
 
-    // 結合 Canny 邊緣強化低色差拼圖塊邊界
     final blurredGray = cv.gaussianBlur(gray, (5, 5), 1.2);
     final edges = cv.canny(blurredGray, 40, 120);
     final combinedFg = cv.bitwiseOR(fgColorMask, edges);
@@ -108,7 +393,6 @@ class PieceSegmenter {
     final closed = cv.morphologyEx(combinedFg, cv.MORPH_CLOSE, closeKernel);
     final cleanedMask = cv.morphologyEx(closed, cv.MORPH_OPEN, openKernel);
 
-    // 釋放前處理暫存矩陣
     lab.dispose();
     gray.dispose();
     lowerBg.dispose();
@@ -122,20 +406,23 @@ class PieceSegmenter {
     openKernel.dispose();
     closed.dispose();
 
-    // 2. 尋找候選拼圖塊輪廓
-    final (contours, _) =
-        cv.findContours(cleanedMask, cv.RETR_EXTERNAL, cv.CHAIN_APPROX_SIMPLE);
+    final (contours, hierarchy) = cv.findContours(
+      cleanedMask,
+      cv.RETR_EXTERNAL,
+      cv.CHAIN_APPROX_SIMPLE,
+    );
+    hierarchy.dispose();
     cleanedMask.dispose();
 
     final detectedPieces = <DetectedPiece>[];
     final validContourIndices = <int>[];
 
-    final double minPieceArea = frameArea * 0.008; // 至少佔畫面 0.8%
-    final double maxPieceArea = frameArea * 0.55; // 至多佔畫面 55%
+    final double minPieceArea = frameArea * 0.008;
+    final double maxPieceArea = frameArea * 0.55;
 
     for (int i = 0; i < contours.length; i++) {
       final contour = contours[i];
-      final area = cv.contourArea(contour);
+      final double area = cv.contourArea(contour);
       if (area < minPieceArea || area > maxPieceArea) continue;
 
       final rect = cv.boundingRect(contour);
@@ -155,8 +442,7 @@ class PieceSegmenter {
         (rect.height / frameH).clamp(0.01, 1.0),
       );
 
-      // 簡化多邊形供 UI 繪製 AR 輪廓
-      final peri = cv.arcLength(contour, true);
+      final double peri = cv.arcLength(contour, true);
       final approx = cv.approxPolyDP(contour, 0.012 * peri, true);
       final polyNorm = <Offset>[];
       for (int j = 0; j < approx.length; j++) {
@@ -165,10 +451,9 @@ class PieceSegmenter {
       }
       approx.dispose();
 
-      // 分析四邊是否含有直邊（邊框塊或角落塊）
       final edgeAnalysis = _analyzeContourEdges(contour, rotRect);
+      final int pieceId = detectedPieces.length + 1;
 
-      final pieceId = detectedPieces.length + 1;
       detectedPieces.add(
         DetectedPiece(
           id: pieceId,
@@ -184,105 +469,75 @@ class PieceSegmenter {
       validContourIndices.add(i);
     }
 
-    // 3. 若成功分割出拼圖塊，選出距離 targetPointNormalized 最近的拼圖塊作為鎖定目標
-    if (detectedPieces.isNotEmpty) {
-      int bestIdx = 0;
-      double minDist = double.infinity;
-      for (int i = 0; i < detectedPieces.length; i++) {
-        final d =
-            (detectedPieces[i].centerNormalized - targetPointNormalized).distance;
-        if (d < minDist) {
-          minDist = d;
-          bestIdx = i;
-        }
-      }
+    return (
+      pieces: detectedPieces,
+      contours: contours,
+      validIndices: validContourIndices,
+    );
+  }
 
-      // 標記鎖定目標
-      for (int i = 0; i < detectedPieces.length; i++) {
-        if (i == bestIdx) {
-          detectedPieces[i] = detectedPieces[i].copyWith(isLockedTarget: true);
-        }
-      }
+  static cv.Mat _buildErodedMask(cv.Mat rawMask, int w, int h) {
+    final int erodeRadius =
+        math.max(2, (math.min(w, h) * 0.055).round());
+    final erodeKernel = cv.getStructuringElement(
+      cv.MORPH_ELLIPSE,
+      (erodeRadius * 2 + 1, erodeRadius * 2 + 1),
+    );
+    final eroded = cv.erode(rawMask, erodeKernel);
+    erodeKernel.dispose();
 
-      final activePiece = detectedPieces[bestIdx];
-      final targetContour = contours[validContourIndices[bestIdx]];
-      final rect = cv.boundingRect(targetContour);
-
-      // 建立該拼圖塊的局部遮罩並向內侵蝕 (Erode 6% 寬度)，排除邊緣陰影與桌面背景
-      final roiRect = cv.Rect(
-        rect.x.clamp(0, frameW - 2),
-        rect.y.clamp(0, frameH - 2),
-        rect.width.clamp(2, frameW - rect.x),
-        rect.height.clamp(2, frameH - rect.y),
-      );
-
-      final fullPieceMask = cv.Mat.zeros(frameH, frameW, cv.MatType.CV_8UC1);
-      cv.drawContours(
-        fullPieceMask,
-        contours,
-        validContourIndices[bestIdx],
-        cv.Scalar.all(255),
-        thickness: -1,
-      );
-
-      final croppedBgr = frameBgr.region(roiRect).clone();
-      final croppedMask = fullPieceMask.region(roiRect).clone();
-      fullPieceMask.dispose();
-
-      final int erodeRadius =
-          math.max(3, (math.min(roiRect.width, roiRect.height) * 0.065).round());
-      final erodeKernel = cv.getStructuringElement(
-        cv.MORPH_ELLIPSE,
-        (erodeRadius * 2 + 1, erodeRadius * 2 + 1),
-      );
-      final erodedMask = cv.erode(croppedMask, erodeKernel);
-      erodeKernel.dispose();
-      croppedMask.dispose();
-      contours.dispose();
-
-      return (
-        allPieces: detectedPieces,
-        targetPatch: SegmentedTargetPatch(
-          pieceInfo: activePiece,
-          croppedBgr: croppedBgr,
-          erodedMask: erodedMask,
-        ),
-      );
+    // 若拼圖塊極小導致侵蝕後有效像素過少，退回輕微侵蝕保留內部細節
+    if (cv.countNonZero(eroded) < 36) {
+      eroded.dispose();
+      return rawMask.clone();
     }
+    return eroded;
+  }
 
-    contours.dispose();
-
-    // 4. 保底機制：若桌面背景複雜無法分割出輪廓，自動擷取準星中央圓形核心圖案
+  static ({
+    List<DetectedPiece> allPieces,
+    SegmentedTargetPatch targetPatch,
+  }) _buildCircularCoreFallback({
+    required cv.Mat frameBgr,
+    required int frameW,
+    required int frameH,
+    required Offset targetPointNormalized,
+  }) {
     final double radiusPx = math.min(frameW, frameH) * 0.14;
+    final int r = math.max(12, radiusPx.round());
     final int cx = (targetPointNormalized.dx * frameW).round().clamp(
-          radiusPx.round() + 2,
-          frameW - radiusPx.round() - 2,
+          r + 2,
+          math.max(r + 2, frameW - r - 2),
         );
     final int cy = (targetPointNormalized.dy * frameH).round().clamp(
-          radiusPx.round() + 2,
-          frameH - radiusPx.round() - 2,
+          r + 2,
+          math.max(r + 2, frameH - r - 2),
         );
-    final int r = radiusPx.round();
 
-    final roiRect = cv.Rect(cx - r, cy - r, r * 2, r * 2);
+    final roiRect = cv.Rect(
+      (cx - r).clamp(0, frameW - 2),
+      (cy - r).clamp(0, frameH - 2),
+      (r * 2).clamp(2, frameW - (cx - r).clamp(0, frameW - 2)),
+      (r * 2).clamp(2, frameH - (cy - r).clamp(0, frameH - 2)),
+    );
     final croppedBgr = frameBgr.region(roiRect).clone();
-    final circleMask = cv.Mat.zeros(r * 2, r * 2, cv.MatType.CV_8UC1);
+    final circleMask =
+        cv.Mat.zeros(roiRect.height, roiRect.width, cv.MatType.CV_8UC1);
     cv.circle(
       circleMask,
-      cv.Point(r, r),
-      (r * 0.88).round(),
+      cv.Point(roiRect.width ~/ 2, roiRect.height ~/ 2),
+      (math.min(roiRect.width, roiRect.height) * 0.44).round(),
       cv.Scalar.all(255),
       thickness: -1,
     );
 
-    // 產生圓形多邊形頂點供 AR 畫面呈現
     final circlePoly = <Offset>[];
     for (int k = 0; k < 24; k++) {
-      final theta = k * 2 * math.pi / 24;
+      final double theta = k * 2 * math.pi / 24;
       circlePoly.add(
         Offset(
-          (cx + r * math.cos(theta)) / frameW,
-          (cy + r * math.sin(theta)) / frameH,
+          ((cx + r * math.cos(theta)) / frameW).clamp(0.0, 1.0),
+          ((cy + r * math.sin(theta)) / frameH).clamp(0.0, 1.0),
         ),
       );
     }
@@ -290,10 +545,10 @@ class PieceSegmenter {
     final fallbackPiece = DetectedPiece(
       id: 1,
       boundingBoxNormalized: Rect.fromLTRB(
-        (cx - r) / frameW,
-        (cy - r) / frameH,
-        (cx + r) / frameW,
-        (cy + r) / frameH,
+        ((cx - r) / frameW).clamp(0.0, 1.0),
+        ((cy - r) / frameH).clamp(0.0, 1.0),
+        ((cx + r) / frameW).clamp(0.0, 1.0),
+        ((cy + r) / frameH).clamp(0.0, 1.0),
       ),
       centerNormalized: Offset(cx / frameW, cy / frameH),
       contourPointsNormalized: circlePoly,
@@ -328,20 +583,18 @@ class PieceSegmenter {
     final double cx = rotRect.center.x;
     final double cy = rotRect.center.y;
 
-    // 分別收集四個方向的局部座標偏移量 (Top: -Y, Right: +X, Bottom: +Y, Left: -X)
     final sideDeviations = List.generate(4, (_) => <double>[]);
 
     for (int i = 0; i < contour.length; i++) {
       final pt = contour[i];
-      final dx = pt.x - cx;
-      final dy = pt.y - cy;
-      final lx = dx * cosA - dy * sinA;
-      final ly = dx * sinA + dy * cosA;
+      final double dx = pt.x - cx;
+      final double dy = pt.y - cy;
+      final double lx = dx * cosA - dy * sinA;
+      final double ly = dx * sinA + dy * cosA;
 
-      final nx = lx / (w * 0.5);
-      final ny = ly / (h * 0.5);
+      final double nx = lx / (w * 0.5);
+      final double ny = ly / (h * 0.5);
 
-      // 忽略四個角落區域 (-0.65 ~ +0.65 之間才算邊中段)
       if (nx.abs() < 0.65 && ny < -0.25) {
         sideDeviations[0].add(ny.abs()); // Top
       } else if (ny.abs() < 0.65 && nx > 0.25) {
@@ -353,7 +606,6 @@ class PieceSegmenter {
       }
     }
 
-    // 對應四邊在局部座標系的外法線角度：Top(-90°), Right(0°), Bottom(90°), Left(180°)
     const localNormals = [-90.0, 0.0, 90.0, 180.0];
     final flatSideIndices = <int>[];
     final flatNormals = <double>[];
@@ -367,10 +619,9 @@ class PieceSegmenter {
         if (v < minV) minV = v;
         if (v > maxV) maxV = v;
       }
-      // 若該邊中段的最大與最小法向起伏差小於 0.11 (無凸頭也無凹槽)，即判定為直邊
-      if ((maxV - minV) < 0.11) {
+      if ((maxV - minV) < 0.115) {
         flatSideIndices.add(s);
-        final worldNormal = (rotRect.angle + localNormals[s]) % 360.0;
+        final double worldNormal = (rotRect.angle + localNormals[s]) % 360.0;
         flatNormals.add(worldNormal < 0 ? worldNormal + 360.0 : worldNormal);
       }
     }

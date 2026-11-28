@@ -243,7 +243,7 @@ class _HomeScreenState extends State<HomeScreen> {
                             ),
                             const SizedBox(height: 4),
                             Text(
-                              '底圖解析度 ${proj.overviewWidth}×${proj.overviewHeight} · 免輸入片數自動多尺度比對',
+                              '底圖 ${proj.overviewWidth}×${proj.overviewHeight} · EdgeSAM + XFeat + DINOv3 神經引擎',
                               style: const TextStyle(
                                 fontSize: 12,
                                 color: Colors.white60,

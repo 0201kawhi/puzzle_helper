@@ -1,4 +1,5 @@
 import 'dart:io';
+import 'dart:isolate';
 import 'package:flutter/material.dart';
 import 'package:image_picker/image_picker.dart';
 import 'package:path/path.dart' as p;
@@ -84,10 +85,13 @@ class _ProjectSetupScreenState extends State<ProjectSetupScreen> {
       _processingStatus = '正在偵測拼圖外盒四邊角點...';
     });
 
-    final detected = PerspectiveCorrector.detectDefaultCorners(xFile.path);
+    final pathCopy = xFile.path;
+    final detected = await Isolate.run(
+      () => PerspectiveCorrector.detectDefaultCorners(pathCopy),
+    );
     if (!mounted) return;
     setState(() {
-      _rawPickedOverviewPath = xFile.path;
+      _rawPickedOverviewPath = pathCopy;
       _perspectiveCorners = detected;
       _isProcessing = false;
     });
@@ -107,10 +111,14 @@ class _ProjectSetupScreenState extends State<ProjectSetupScreen> {
         projDir.path,
         'overview_${DateTime.now().millisecondsSinceEpoch}.jpg',
       );
-      final dims = PerspectiveCorrector.warpPerspectiveAndSave(
-        inputPath: _rawPickedOverviewPath!,
-        outputPath: outPath,
-        cornersNormalized: _perspectiveCorners,
+      final inPath = _rawPickedOverviewPath!;
+      final cornersCopy = List<Offset>.from(_perspectiveCorners);
+      final dims = await Isolate.run(
+        () => PerspectiveCorrector.warpPerspectiveAndSave(
+          inputPath: inPath,
+          outputPath: outPath,
+          cornersNormalized: cornersCopy,
+        ),
       );
 
       if (!mounted) return;
@@ -149,7 +157,7 @@ class _ProjectSetupScreenState extends State<ProjectSetupScreen> {
 
     setState(() {
       _isProcessing = true;
-      _processingStatus = '正在使用 AKAZE 特徵將局部高畫質圖映射至全貌底圖...';
+      _processingStatus = '正在使用 XFeat 神經特徵與 MAGSAC++ 對齊局部高畫質圖...';
     });
 
     try {
@@ -159,7 +167,7 @@ class _ProjectSetupScreenState extends State<ProjectSetupScreen> {
       await File(xFile.path).copy(savedTilePath);
 
       final label = '局部特寫 #${_detailTiles.length + 1}';
-      final alignedTile = ReferenceMapper.alignDetailTileToOverview(
+      final alignedTile = await ReferenceMapper.alignDetailTileAsync(
         tileId: tileId,
         label: label,
         tileImagePath: savedTilePath,
