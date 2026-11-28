@@ -15,16 +15,10 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Ensure wget is installed (required by opencv_dart iOS Makefile)
-        run: |
-          if ! command -v wget &> /dev/null; then
-            brew install wget
-          fi
-
       - name: Set up Flutter
         uses: subosito/flutter-action@v2
         with:
-          flutter-version: '3.27.4'
+          flutter-version: '3.35.7'
           channel: 'stable'
           cache: true
 
@@ -32,7 +26,6 @@ jobs:
         run: |
           mkdir -p /tmp/puzzle_ios_backup
           cp -r lib /tmp/puzzle_ios_backup/
-          cp -r assets /tmp/puzzle_ios_backup/
           cp pubspec.yaml /tmp/puzzle_ios_backup/
           cp analysis_options.yaml /tmp/puzzle_ios_backup/
 
@@ -41,7 +34,6 @@ jobs:
 
           rm -rf lib test
           cp -r /tmp/puzzle_ios_backup/lib ./
-          cp -r /tmp/puzzle_ios_backup/assets ./
           cp /tmp/puzzle_ios_backup/pubspec.yaml ./
           cp /tmp/puzzle_ios_backup/analysis_options.yaml ./
 
