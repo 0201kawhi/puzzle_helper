@@ -191,7 +191,7 @@ class OrtVisionEngine {
     }
 
     final cv.Mat contGray =
-        resizedGray.isContinus ? resizedGray : resizedGray.clone();
+        resizedGray.isContinuous ? resizedGray : resizedGray.clone();
     if (!identical(contGray, resizedGray)) {
       resizedGray.dispose();
     }
@@ -234,7 +234,7 @@ class OrtVisionEngine {
       cv.Mat? contMask;
       Uint8List? maskBytes;
       if (validMask != null && !validMask.isEmpty) {
-        contMask = validMask.isContinus ? validMask : validMask.clone();
+        contMask = validMask.isContinuous ? validMask : validMask.clone();
         maskBytes = contMask.data;
       }
 
@@ -341,7 +341,7 @@ class OrtVisionEngine {
 
       for (int b = 0; b < 4; b++) {
         final contG =
-            rotGrays[b].isContinus ? rotGrays[b] : rotGrays[b].clone();
+            rotGrays[b].isContinuous ? rotGrays[b] : rotGrays[b].clone();
         final bytes = contG.data;
         final int offset = b * planeLen;
         for (int i = 0; i < planeLen; i++) {
@@ -371,7 +371,7 @@ class OrtVisionEngine {
       final results = <XFeatKeypoints>[];
       for (int b = 0; b < 4; b++) {
         final contM =
-            rotMasks[b].isContinus ? rotMasks[b] : rotMasks[b].clone();
+            rotMasks[b].isContinuous ? rotMasks[b] : rotMasks[b].clone();
         final maskBytes = contM.data;
         final (int origW, int origH) = origDims[b];
         final double sx = origW / sz;
@@ -453,7 +453,7 @@ class OrtVisionEngine {
     final int netH = _roundToMultiple((origH * scale).round(), 16, minVal: 128);
 
     final resizedBgr = cv.resize(bgr, (netW, netH));
-    final contBgr = resizedBgr.isContinus ? resizedBgr : resizedBgr.clone();
+    final contBgr = resizedBgr.isContinuous ? resizedBgr : resizedBgr.clone();
     if (!identical(contBgr, resizedBgr)) {
       resizedBgr.dispose();
     }
@@ -601,7 +601,7 @@ class OrtVisionEngine {
 
       for (int b = 0; b < 4; b++) {
         final contB =
-            rotBgr128[b].isContinus ? rotBgr128[b] : rotBgr128[b].clone();
+            rotBgr128[b].isContinuous ? rotBgr128[b] : rotBgr128[b].clone();
         final bgrBytes = contB.data;
         final int batchBase = b * 3 * planeLen;
         for (int i = 0; i < planeLen; i++) {
@@ -633,7 +633,7 @@ class OrtVisionEngine {
       final descriptors = <DinoPieceDescriptor>[];
       for (int b = 0; b < 4; b++) {
         final contM8 =
-            rotMask8[b].isContinus ? rotMask8[b] : rotMask8[b].clone();
+            rotMask8[b].isContinuous ? rotMask8[b] : rotMask8[b].clone();
         final m8Bytes = contM8.data;
 
         final dir2x2 = Float32List(4 * cDim);
@@ -755,7 +755,7 @@ class OrtVisionEngine {
     final roiCrop = frameBgr.region(roiRect);
     final resized384 = cv.resize(roiCrop, (edgeSamInputSize, edgeSamInputSize));
     roiCrop.dispose();
-    final cont384 = resized384.isContinus ? resized384 : resized384.clone();
+    final cont384 = resized384.isContinuous ? resized384 : resized384.clone();
     if (!identical(cont384, resized384)) {
       resized384.dispose();
     }
